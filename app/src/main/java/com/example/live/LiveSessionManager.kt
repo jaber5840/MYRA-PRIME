@@ -7,6 +7,7 @@ import com.example.BuildConfig
 import com.example.tools.ToolExecutionEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -18,8 +19,10 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
-import okio.ByteString.Companion.decodeBase64
+import java.net.InetAddress
+import java.net.Socket
 import java.util.concurrent.TimeUnit
+import javax.net.SocketFactory
 
 enum class ZoyaState {
     IDLE,
@@ -28,6 +31,7 @@ enum class ZoyaState {
     SPEAKING
 }
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class LiveSessionManager(
     private val context: Context,
     private val toolEngine: ToolExecutionEngine,
@@ -53,13 +57,33 @@ class LiveSessionManager(
     private var isStopping = false
     private val sessionLock = Any()
 
+    // Reusable PCM conversion buffer to avoid per-20ms-frame GC allocations
+    private var pcmByteBuffer = ByteArray(1024)
+
+    private val lowLatencySocketFactory = object : SocketFactory() {
+        private val delegate = getDefault()
+        private fun tune(socket: Socket): Socket = socket.apply {
+            try { tcpNoDelay = true } catch (_: Exception) {}
+            try { trafficClass = 0x10 } catch (_: Exception) {}
+        }
+        override fun createSocket(): Socket = tune(delegate.createSocket())
+        override fun createSocket(host: String, port: Int): Socket = tune(delegate.createSocket(host, port))
+        override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
+            tune(delegate.createSocket(host, port, localHost, localPort))
+        override fun createSocket(host: InetAddress, port: Int): Socket = tune(delegate.createSocket(host, port))
+        override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket =
+            tune(delegate.createSocket(address, port, localAddress, localPort))
+    }
+
     private val client = OkHttpClient.Builder()
-        .connectTimeout(30, TimeUnit.SECONDS)
+        .socketFactory(lowLatencySocketFactory)
+        .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
-        .pingInterval(15, TimeUnit.SECONDS)
+        .pingInterval(20, TimeUnit.SECONDS)
         .build()
 
     private val scope = CoroutineScope(Dispatchers.IO + Job())
+    private val serverParseDispatcher = Dispatchers.IO.limitedParallelism(1)
 
     private val json = Json { ignoreUnknownKeys = true }
     
@@ -318,15 +342,21 @@ class LiveSessionManager(
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 if (webSocket !== this@LiveSessionManager.webSocket || isStopping) return
-                Log.d("ZoyaDiagnostic", "WebSocket Text Msg Received (length: ${text.length})")
-                handleServerMessage(text)
+                scope.launch(serverParseDispatcher) {
+                    if (webSocket === this@LiveSessionManager.webSocket && !isStopping) {
+                        handleServerMessage(text)
+                    }
+                }
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: okio.ByteString) {
                 if (webSocket !== this@LiveSessionManager.webSocket || isStopping) return
                 val text = bytes.utf8()
-                Log.d("ZoyaDiagnostic", "WebSocket Binary Msg Received (utf8 length: ${text.length})")
-                handleServerMessage(text)
+                scope.launch(serverParseDispatcher) {
+                    if (webSocket === this@LiveSessionManager.webSocket && !isStopping) {
+                        handleServerMessage(text)
+                    }
+                }
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -461,6 +491,7 @@ class LiveSessionManager(
         val ws = webSocket
         if (ws == null || !isSocketOpen || !isSetupComplete || isStopping || _zoyaState.value == ZoyaState.IDLE) return
         addMessage("You: $text")
+        _zoyaState.value = ZoyaState.THINKING
         val msg = buildJsonObject {
             putJsonObject("clientContent") {
                 putJsonArray("turns") {
@@ -486,30 +517,21 @@ class LiveSessionManager(
         if (ws == null || !isSocketOpen || !isSetupComplete || isStopping || _zoyaState.value == ZoyaState.IDLE) {
             return
         }
-        
-        Log.v("ZoyaDiagnostic", "Sending audio chunk size=${length} to Gemini")
-        // Convert ShortArray to ByteArray (Little Endian)
-        val byteArray = ByteArray(length * 2)
+
+        val byteCount = length * 2
+        if (pcmByteBuffer.size < byteCount) {
+            pcmByteBuffer = ByteArray(byteCount)
+        }
         for (i in 0 until length) {
-            val s = pcmData[i]
-            byteArray[i * 2] = (s.toInt() and 0x00FF).toByte()
-            byteArray[i * 2 + 1] = (s.toInt() shr 8).toByte()
+            val s = pcmData[i].toInt()
+            pcmByteBuffer[i * 2] = (s and 0x00FF).toByte()
+            pcmByteBuffer[i * 2 + 1] = (s shr 8).toByte()
         }
-        
-        val base64Data = Base64.encodeToString(byteArray, Base64.NO_WRAP)
-        
-        val inputMsg = buildJsonObject {
-            putJsonObject("realtimeInput") {
-                putJsonArray("mediaChunks") {
-                    add(buildJsonObject {
-                        put("mimeType", "audio/pcm;rate=16000")
-                        put("data", base64Data)
-                    })
-                }
-            }
-        }
+
+        val base64Data = Base64.encodeToString(pcmByteBuffer, 0, byteCount, Base64.NO_WRAP)
+        val payload = """{"realtimeInput":{"mediaChunks":[{"mimeType":"audio/pcm;rate=16000","data":"$base64Data"}]}}"""
         try {
-            ws.send(inputMsg.toString())
+            ws.send(payload)
         } catch (e: Exception) {
             Log.w("ZoyaDiagnostic", "Failed to send audio chunk: ${e.message}")
         }
@@ -549,8 +571,8 @@ class LiveSessionManager(
                         put("disabled", false)
                         put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
                         put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
-                        put("prefixPaddingMs", 60)
-                        put("silenceDurationMs", 150)
+                        put("prefixPaddingMs", 40)
+                        put("silenceDurationMs", 100)
                     }
                 }
                 putJsonObject("systemInstruction") {
@@ -586,8 +608,10 @@ class LiveSessionManager(
                 val serverContent = jsonMsg["serverContent"]?.jsonObject
                 val modelTurn = serverContent?.get("modelTurn")?.jsonObject
                 
-                if (serverContent?.get("interrupted")?.jsonPrimitive?.content == "true" || serverContent?.get("interrupted")?.jsonPrimitive?.booleanOrNull == true) {
+                val interrupted = serverContent?.get("interrupted")?.jsonPrimitive
+                if (interrupted?.booleanOrNull == true || interrupted?.content == "true") {
                     onInterrupt()
+                    _zoyaState.value = ZoyaState.LISTENING
                 }
                 
                 modelTurn?.get("parts")?.jsonArray?.forEach { partElement ->
@@ -596,7 +620,9 @@ class LiveSessionManager(
                     if (part.containsKey("inlineData")) {
                        val dataBase64 = part["inlineData"]?.jsonObject?.get("data")?.jsonPrimitive?.content
                        if (dataBase64 != null) {
-                           _zoyaState.value = ZoyaState.SPEAKING
+                           if (_zoyaState.value != ZoyaState.SPEAKING) {
+                               _zoyaState.value = ZoyaState.SPEAKING
+                           }
                            val rawBytes = Base64.decode(dataBase64, Base64.NO_WRAP)
                            onAudioOut(rawBytes)
                        }
@@ -610,7 +636,8 @@ class LiveSessionManager(
                     }
                 }
                 
-                if (serverContent?.containsKey("turnComplete") == true && serverContent["turnComplete"]?.jsonPrimitive?.content == "true") {
+                val turnComplete = serverContent?.get("turnComplete")?.jsonPrimitive
+                if (turnComplete?.booleanOrNull == true || turnComplete?.content == "true") {
                     _zoyaState.value = ZoyaState.LISTENING
                 }
             }
@@ -652,7 +679,14 @@ class LiveSessionManager(
                       }
                   }
               }
-              webSocket?.send(responseMsg.toString())
+              val ws = webSocket
+              if (ws != null && isSocketOpen && !isStopping) {
+                  try {
+                      ws.send(responseMsg.toString())
+                  } catch (e: Exception) {
+                      Log.w("ZoyaDiagnostic", "Failed to send tool response: ${e.message}")
+                  }
+              }
          }
     }
 }

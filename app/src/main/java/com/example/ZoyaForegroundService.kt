@@ -49,12 +49,10 @@ class ZoyaForegroundService : Service() {
     private val sampleRate = 16000
     private val channelConfig = AudioFormat.CHANNEL_IN_MONO
     private val audioFormat = AudioFormat.ENCODING_PCM_16BIT
-    private val bufferSize = AudioRecord.getMinBufferSize(sampleRate, channelConfig, audioFormat) * 4
 
-    // Configuration for audio output (24kHz, Mono, PCM 16-bit is typical for server output)
+    // Configuration for audio output (24kHz, Mono, PCM 16-bit)
     private val outputSampleRate = 24000
     private val outChannelConfig = AudioFormat.CHANNEL_OUT_MONO
-    private val outBufferSize = AudioTrack.getMinBufferSize(outputSampleRate, outChannelConfig, audioFormat) * 4
 
     companion object {
         var currentState: ZoyaState = ZoyaState.IDLE
@@ -208,19 +206,23 @@ class ZoyaForegroundService : Service() {
         }
     }
 
+    private var lastOutLevelTime = 0L
+
     private fun playAudio(data: ByteArray) {
         if (!_isVoiceEnabled.value) return
         try {
             audioOutputQueue.offer(data)
-            if (data.size >= 2) {
+            val now = System.currentTimeMillis()
+            if (data.size >= 2 && now - lastOutLevelTime >= 40L) {
+                lastOutLevelTime = now
                 var sum = 0L
-                val samples = minOf(data.size / 2, 400)
+                val samples = minOf(data.size / 2, 320)
                 for (i in 0 until samples) {
                     val sample = (data[i * 2].toInt() and 0xFF) or (data[i * 2 + 1].toInt() shl 8)
                     sum += abs(sample.toShort().toLong())
                 }
                 val normalized = ((sum.toFloat() / samples) / 6000f).coerceIn(0f, 1f)
-                _audioLevel.value = maxOf(_audioLevel.value * 0.6f, normalized)
+                _audioLevel.value = maxOf(_audioLevel.value * 0.55f, normalized)
             }
         } catch (e: Exception) {
             Log.e("ZoyaDiagnostic", "Error queueing audio", e)
@@ -248,9 +250,9 @@ class ZoyaForegroundService : Service() {
 
         try {
             val minBuf = AudioRecord.getMinBufferSize(sampleRate, channelConfig, audioFormat)
-            // 30ms of audio at 16kHz = 480 samples for crisp, low-latency streaming
-            val chunkSize = 480
-            val finalBuf = if (minBuf > 0) maxOf(minBuf * 2, chunkSize * 4) else 4096
+            // 20ms of audio at 16kHz = 320 samples (640 bytes) for real-time low-latency streaming
+            val chunkSize = 320
+            val finalBuf = if (minBuf > 0) maxOf(minBuf, chunkSize * 8) else 4096
 
             Log.i("ZoyaDiagnostic", "Starting low-latency microphone recording. bufSize=$finalBuf, chunk=$chunkSize")
 
@@ -324,7 +326,7 @@ class ZoyaForegroundService : Service() {
 
     private var silentChunkCount = 0
     private var lastUiLevelTime = 0L
-    private val silenceBuffer = ShortArray(480)
+    private val silenceBuffer = ShortArray(320)
 
     private fun processAudio(buffer: ShortArray, length: Int) {
         val state = liveSessionManager.zoyaState.value
@@ -337,23 +339,25 @@ class ZoyaForegroundService : Service() {
         val micNormalized = (avg / 3500f).coerceIn(0f, 1f)
 
         val now = System.currentTimeMillis()
-        if (now - lastUiLevelTime >= 50L) {
+        if (now - lastUiLevelTime >= 40L) {
             lastUiLevelTime = now
             if (state == ZoyaState.LISTENING) {
-                _audioLevel.value = (_audioLevel.value * 0.45f + micNormalized * 0.55f).coerceIn(0f, 1f)
+                _audioLevel.value = (_audioLevel.value * 0.4f + micNormalized * 0.6f).coerceIn(0f, 1f)
             } else if (state != ZoyaState.SPEAKING) {
-                _audioLevel.value = (_audioLevel.value * 0.7f).coerceIn(0f, 1f)
+                _audioLevel.value = (_audioLevel.value * 0.65f).coerceIn(0f, 1f)
             }
         }
 
         if (state != ZoyaState.IDLE) {
-            // Zero out pure ambient background hiss after 120ms of quiet so Gemini's VAD detects end-of-speech immediately
-            if (avg >= 260f) {
+            // Higher barge-in threshold while Zoya is speaking avoids echo stalling Gemini's turn completion;
+            // crisp speech threshold + 80ms hangover in LISTENING gives instant end-of-speech detection.
+            val voiceThreshold = if (state == ZoyaState.SPEAKING) 900f else 230f
+            if (avg >= voiceThreshold) {
                 silentChunkCount = 0
                 liveSessionManager.sendAudioData(buffer, length)
             } else {
                 silentChunkCount++
-                if (silentChunkCount <= 4) {
+                if (silentChunkCount <= 4 && state != ZoyaState.SPEAKING) {
                     liveSessionManager.sendAudioData(buffer, length)
                 } else {
                     liveSessionManager.sendAudioData(silenceBuffer, minOf(length, silenceBuffer.size))
