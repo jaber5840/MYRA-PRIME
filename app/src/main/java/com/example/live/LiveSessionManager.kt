@@ -399,6 +399,8 @@ class LiveSessionManager(
     }
 
     private fun sendInitialPrompt(ws: WebSocket) {
+        val prefs = context.getSharedPreferences("ZoyaPrefs", Context.MODE_PRIVATE)
+        val language = prefs.getString("assistant_language", "Bangla") ?: "Bangla"
         val msg = buildJsonObject {
             putJsonObject("clientContent") {
                 putJsonArray("turns") {
@@ -406,7 +408,7 @@ class LiveSessionManager(
                         put("role", "user")
                         putJsonArray("parts") {
                             add(buildJsonObject {
-                                put("text", "Hi Zoya! Introduce yourself briefly.")
+                                put("text", "Say a 2-word ready greeting in $language.")
                             })
                         }
                     })
@@ -414,7 +416,11 @@ class LiveSessionManager(
                 put("turnComplete", true)
             }
         }
-        ws.send(msg.toString())
+        try {
+            ws.send(msg.toString())
+        } catch (e: Exception) {
+            Log.w("ZoyaDiagnostic", "Failed to send initial prompt: ${e.message}")
+        }
     }
 
     private fun addMessage(msg: String) {
@@ -527,6 +533,9 @@ class LiveSessionManager(
                 put("model", "models/gemini-2.5-flash-native-audio-latest")
                 putJsonObject("generationConfig") {
                     putJsonArray("responseModalities") { add("AUDIO") }
+                    putJsonObject("thinkingConfig") {
+                        put("thinkingBudget", 0)
+                    }
                     putJsonObject("speechConfig") {
                         putJsonObject("voiceConfig") {
                             putJsonObject("prebuiltVoiceConfig") {
@@ -535,10 +544,19 @@ class LiveSessionManager(
                         }
                     }
                 }
+                putJsonObject("realtimeInputConfig") {
+                    putJsonObject("automaticActivityDetection") {
+                        put("disabled", false)
+                        put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
+                        put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
+                        put("prefixPaddingMs", 100)
+                        put("silenceDurationMs", 250)
+                    }
+                }
                 putJsonObject("systemInstruction") {
                     putJsonArray("parts") {
                         add(buildJsonObject {
-                            put("text", "You are Zoya, a fast, helpful AI assistant on the user's Android phone. Primary conversation language: $language. $modeInstruction\nCRITICAL RULE: DO NOT output any internal thinking, planning, or narration. NEVER say what you are going to do before doing it. JUST CALL THE TOOL IN SILENCE. Keep your verbal responses EXTREMELY short, brief, and NEVER repeat yourself. Do not use filler words.\n\nCRITICAL: DO NOT INVENT NUMBERS. NEVER DIAL 121. If the user asks to call someone by name (e.g. 'Shivank' or 'Rahul'), you MUST pass their EXACT NAME into the contactName parameter of the tool. The tool will find the number automatically! If you don't know the name, ask the user. DO NOT GUESS NUMBERS.\n\nCALLING INSTRUCTIONS:\nWhen asked to call, DO NOT explain your plan. 1. use getSimCardInfo. 2. use searchAndCallContact with useDialer=true FIRST. This opens the dialer, entirely overwrites/clears any old number, and types the new number so the user can verify it safely. 3. Verbally say ONLY ONCE: 'Maine number enter kar diya hai. [Ask for SIM if 2 SIMs present: Kaunse SIM me balance hai, 1 ya 2? Agar confirm hai to call laga du?]' 4. AFTER user confirms, use searchAndCallContact with useDialer=false and simSlot to instantly start the call.\n\nUI ACTIONS:\nTo do real human-like clicks that show onscreen, use clickTextOnScreen, openNotificationPanel, or openQuickSettings.\nIf asked to turn on torch, use toggleTorch. If asked to change brightness, use setBrightness. If asked to set volume, use setVolumePercent. If asked for camera or other apps, use openApp.")
+                            put("text", "You are Zoya, an ultra-fast, concise AI assistant on the user's Android phone. Primary conversation language: $language. $modeInstruction\nSPEED RULE: Respond immediately in 1 short sentence max. Never narrate your plan or repeat yourself. Call tools immediately in silence.\n\nCRITICAL: DO NOT INVENT NUMBERS. NEVER DIAL 121. If the user asks to call someone by name, pass their EXACT NAME into contactName. For calls: 1. use getSimCardInfo. 2. use searchAndCallContact with useDialer=true first. 3. Ask briefly once to confirm calling. 4. After confirmation, call with useDialer=false.\n\nUI & DEVICE TOOLS: Use clickTextOnScreen, openNotificationPanel, openQuickSettings, toggleTorch, setBrightness, setVolumePercent, playMedia, searchYouTube, sendWhatsAppMessage, sendGmail, and openApp directly without preamble.")
                         })
                     }
                 }
@@ -555,16 +573,13 @@ class LiveSessionManager(
     }
 
     private fun handleServerMessage(text: String) {
-        Log.d("LiveSessionManager", "Server msg: $text")
         try {
             val jsonMsg = json.parseToJsonElement(text).jsonObject
-            // DEBUUGING: show keys on UI
-            addMessage("Server says: ${jsonMsg.keys}")
-            
+
             if (jsonMsg.containsKey("setupComplete")) {
                 isSetupComplete = true
                 _lastStatus.value = "Live voice ready"
-                addMessage("Server says: Setup Complete")
+                addMessage("Connected: Zoya is ready.")
                 webSocket?.let { sendInitialPrompt(it) }
             }
             if (jsonMsg.containsKey("serverContent")) {

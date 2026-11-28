@@ -11,8 +11,11 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.os.IBinder
+import android.os.Process
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.example.live.LiveSessionManager
@@ -34,6 +37,8 @@ class ZoyaForegroundService : Service() {
 
     private var audioRecord: AudioRecord? = null
     private var audioTrack: AudioTrack? = null
+    private var acousticEchoCanceler: AcousticEchoCanceler? = null
+    private var noiseSuppressor: NoiseSuppressor? = null
 
     lateinit var liveSessionManager: LiveSessionManager
     private lateinit var toolEngine: ToolExecutionEngine
@@ -150,9 +155,12 @@ class ZoyaForegroundService : Service() {
     private fun startAudioPlaybackLoop() {
         isAudioPlaybackActive = true
         scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+            } catch (_: Exception) {}
             while (isActive && isAudioPlaybackActive) {
                 try {
-                    val data = audioOutputQueue.poll(50, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    val data = audioOutputQueue.poll(15, java.util.concurrent.TimeUnit.MILLISECONDS)
                     if (data != null) {
                         if (audioTrack?.playState != AudioTrack.PLAYSTATE_PLAYING) {
                             audioTrack?.play()
@@ -169,9 +177,9 @@ class ZoyaForegroundService : Service() {
     private fun initAudioTrack() {
         try {
             val minBuf = AudioTrack.getMinBufferSize(outputSampleRate, outChannelConfig, audioFormat)
-            val finalBuf = if (minBuf > 0) minBuf * 4 else 8192
-            
-            audioTrack = AudioTrack.Builder()
+            val finalBuf = if (minBuf > 0) minBuf * 2 else 4096
+
+            val builder = AudioTrack.Builder()
                 .setAudioAttributes(
                     android.media.AudioAttributes.Builder()
                         .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
@@ -187,8 +195,12 @@ class ZoyaForegroundService : Service() {
                 )
                 .setBufferSizeInBytes(finalBuf)
                 .setTransferMode(AudioTrack.MODE_STREAM)
-                .build()
-                
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+            }
+
+            audioTrack = builder.build()
             audioTrack?.play()
             startAudioPlaybackLoop()
         } catch (e: Exception) {
@@ -236,9 +248,11 @@ class ZoyaForegroundService : Service() {
 
         try {
             val minBuf = AudioRecord.getMinBufferSize(sampleRate, channelConfig, audioFormat)
-            val finalBuf = if (minBuf > 0) minBuf * 4 else 8192
-            
-            Log.i("ZoyaDiagnostic", "Starting microphone recording. bufSize=$finalBuf")
+            // 30ms of audio at 16kHz = 480 samples for crisp, low-latency streaming
+            val chunkSize = 480
+            val finalBuf = if (minBuf > 0) maxOf(minBuf * 2, chunkSize * 4) else 4096
+
+            Log.i("ZoyaDiagnostic", "Starting low-latency microphone recording. bufSize=$finalBuf, chunk=$chunkSize")
 
             val ctx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 createAttributionContext("zoya_audio")
@@ -258,38 +272,48 @@ class ZoyaForegroundService : Service() {
                 .setBufferSizeInBytes(finalBuf)
                 .build()
 
-
-
             if (audioRecord?.state != AudioRecord.STATE_INITIALIZED) {
                 Log.e("ZoyaDiagnostic", "AudioRecord initialization failed!")
                 return
+            }
+
+            val sessionId = audioRecord?.audioSessionId ?: 0
+            if (sessionId != 0) {
+                try {
+                    if (AcousticEchoCanceler.isAvailable()) {
+                        acousticEchoCanceler = AcousticEchoCanceler.create(sessionId)?.apply {
+                            enabled = true
+                        }
+                    }
+                    if (NoiseSuppressor.isAvailable()) {
+                        noiseSuppressor = NoiseSuppressor.create(sessionId)?.apply {
+                            enabled = true
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.w("ZoyaDiagnostic", "AudioFX init skipped: ${e.message}")
+                }
             }
 
             audioRecord?.startRecording()
             isRecording = true
 
             scope.launch(Dispatchers.IO) {
-                // Use a smaller fixed chunk size instead of the large buffer for reading
-                // 100ms of audio at 16kHz is 1600 samples
-                val chunkSize = 1600
+                try {
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+                } catch (_: Exception) {}
                 val audioBuffer = ShortArray(chunkSize)
-                var readCount = 0
                 while (isActive && isRecording) {
                     try {
                         val readResult = audioRecord?.read(audioBuffer, 0, chunkSize) ?: 0
                         if (readResult > 0) {
-                            if (readCount % 50 == 0) {
-                                Log.v("ZoyaDiagnostic", "Microphone read loop active. readResult=$readResult")
-                            }
-                            readCount++
                             processAudio(audioBuffer, readResult)
-                        } else {
-                            Log.e("ZoyaDiagnostic", "Microphone read failed or empty: $readResult")
+                        } else if (readResult < 0) {
+                            Log.e("ZoyaDiagnostic", "Microphone read failed: $readResult")
                         }
                     } catch (e: Exception) {
                         Log.e("ZoyaDiagnostic", "Error reading audio", e)
                     }
-                    // No delay needed here as audioRecord?.read is blocking
                 }
                 Log.i("ZoyaDiagnostic", "Microphone loop stopped.")
             }
@@ -353,6 +377,10 @@ class ZoyaForegroundService : Service() {
         _audioLevel.value = 0f
         onStateChange?.invoke(currentState)
         audioOutputQueue.clear()
+        try { acousticEchoCanceler?.release() } catch (e: Exception) {}
+        try { noiseSuppressor?.release() } catch (e: Exception) {}
+        acousticEchoCanceler = null
+        noiseSuppressor = null
         try { audioRecord?.stop() } catch (e: Exception) {}
         try { audioRecord?.release() } catch (e: Exception) {}
         try { audioTrack?.stop() } catch (e: Exception) {}
