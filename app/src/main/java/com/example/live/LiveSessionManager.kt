@@ -40,7 +40,19 @@ class LiveSessionManager(
     private val _messages = MutableStateFlow<List<String>>(emptyList())
     val messages: StateFlow<List<String>> = _messages.asStateFlow()
 
+    private val _lastStatus = MutableStateFlow("")
+    val lastStatus: StateFlow<String> = _lastStatus.asStateFlow()
+
+    @Volatile
     private var webSocket: WebSocket? = null
+    @Volatile
+    private var isSocketOpen = false
+    @Volatile
+    private var isSetupComplete = false
+    @Volatile
+    private var isStopping = false
+    private val sessionLock = Any()
+
     private val client = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
@@ -260,55 +272,130 @@ class LiveSessionManager(
     }
 
     fun startSession() {
-        if (webSocket != null) return
-        
+        synchronized(sessionLock) {
+            if (webSocket != null) return
+            isStopping = false
+            isSocketOpen = false
+            isSetupComplete = false
+        }
+
         val apiKey = resolveApiKey(context)
         if (apiKey.isEmpty()) {
             Log.e("ZoyaDiagnostic", "No API Key found")
-            addMessage("Error: Gemini API Key is missing. Add GEMINI_API_KEY in the Secrets panel or API Key Settings.")
+            val msg = "Gemini API Key missing. Add GEMINI_API_KEY in Secrets or Settings."
+            _lastStatus.value = msg
+            addMessage("Error: $msg")
             _zoyaState.value = ZoyaState.IDLE
             return
         }
-        
+
+        _lastStatus.value = "Connecting to Gemini Live..."
         Log.i("ZoyaDiagnostic", "Connecting to Gemini Live API...")
-        val url = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent?key=$apiKey"
+        val url = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$apiKey"
         val request = Request.Builder().url(url).build()
 
-        webSocket = client.newWebSocket(request, object : WebSocketListener() {
+        val newSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                val shouldAbort = synchronized(sessionLock) {
+                    if (webSocket !== this@LiveSessionManager.webSocket || isStopping) {
+                        true
+                    } else {
+                        isSocketOpen = true
+                        isSetupComplete = false
+                        false
+                    }
+                }
+                if (shouldAbort) {
+                    webSocket.cancel()
+                    return
+                }
                 Log.i("ZoyaDiagnostic", "WebSocket connection OPENED successfully.")
+                _lastStatus.value = "Connected"
                 addMessage("WebSocket Opened")
-                isSetupComplete = false
                 sendSetupMessage(webSocket)
                 _zoyaState.value = ZoyaState.LISTENING
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (webSocket !== this@LiveSessionManager.webSocket || isStopping) return
                 Log.d("ZoyaDiagnostic", "WebSocket Text Msg Received (length: ${text.length})")
                 handleServerMessage(text)
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: okio.ByteString) {
+                if (webSocket !== this@LiveSessionManager.webSocket || isStopping) return
                 val text = bytes.utf8()
                 Log.d("ZoyaDiagnostic", "WebSocket Binary Msg Received (utf8 length: ${text.length})")
                 handleServerMessage(text)
             }
 
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                synchronized(sessionLock) {
+                    if (webSocket !== this@LiveSessionManager.webSocket) return
+                    isSocketOpen = false
+                    isSetupComplete = false
+                    this@LiveSessionManager.webSocket = null
+                }
+                Log.i("ZoyaDiagnostic", "WebSocket CLOSING. Code: $code, Reason: $reason")
+                _lastStatus.value = if (reason.isNotBlank()) "Disconnected ($code): $reason" else "Disconnected ($code)"
+                _zoyaState.value = ZoyaState.IDLE
+                try {
+                    webSocket.close(code, reason)
+                } catch (_: Exception) {
+                }
+            }
+
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                val errorBody = response?.body?.string() ?: "No body"
+                val wasStopping = synchronized(sessionLock) {
+                    if (webSocket !== this@LiveSessionManager.webSocket && !isStopping) {
+                        return
+                    }
+                    if (webSocket === this@LiveSessionManager.webSocket) {
+                        this@LiveSessionManager.webSocket = null
+                    }
+                    isSocketOpen = false
+                    isSetupComplete = false
+                    isStopping
+                }
+
+                if (wasStopping) {
+                    Log.i("ZoyaDiagnostic", "WebSocket closed during stop: ${t.message}")
+                    _zoyaState.value = ZoyaState.IDLE
+                    return
+                }
+
+                val errorBody = try {
+                    response?.body?.string() ?: "No body"
+                } catch (_: Exception) {
+                    "No body"
+                }
                 Log.e("ZoyaDiagnostic", "WebSocket ERROR: ${t.message}, Response: $errorBody", t)
+                _lastStatus.value = "Error: ${t.message ?: "Connection failed"}"
                 addMessage("WebSocket Error: ${t.message}. Details: $errorBody")
                 _zoyaState.value = ZoyaState.IDLE
-                this@LiveSessionManager.webSocket = null
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                synchronized(sessionLock) {
+                    if (webSocket !== this@LiveSessionManager.webSocket) return
+                    isSocketOpen = false
+                    isSetupComplete = false
+                    this@LiveSessionManager.webSocket = null
+                }
                 Log.i("ZoyaDiagnostic", "WebSocket CLOSED. Code: $code, Reason: $reason")
+                _lastStatus.value = if (reason.isNotBlank()) "Disconnected ($code): $reason" else "Disconnected ($code)"
                 addMessage("WebSocket Closed: $reason")
                 _zoyaState.value = ZoyaState.IDLE
-                this@LiveSessionManager.webSocket = null
             }
         })
+
+        synchronized(sessionLock) {
+            if (isStopping) {
+                newSocket.cancel()
+            } else {
+                webSocket = newSocket
+            }
+        }
     }
 
     private fun sendInitialPrompt(ws: WebSocket) {
@@ -335,14 +422,38 @@ class LiveSessionManager(
     }
 
     fun stopSession() {
-        webSocket?.close(1000, "User stopped")
-        webSocket = null
+        val wsToClose: WebSocket?
+        val wasOpen: Boolean
+        synchronized(sessionLock) {
+            isStopping = true
+            isSetupComplete = false
+            wasOpen = isSocketOpen
+            isSocketOpen = false
+            wsToClose = webSocket
+            webSocket = null
+        }
+
+        if (wsToClose != null) {
+            if (wasOpen) {
+                try {
+                    if (!wsToClose.close(1000, "User stopped")) {
+                        wsToClose.cancel()
+                    }
+                } catch (_: Exception) {
+                    wsToClose.cancel()
+                }
+            } else {
+                wsToClose.cancel()
+            }
+        }
         _zoyaState.value = ZoyaState.IDLE
+        _lastStatus.value = "Session stopped"
         addMessage("Session stopped.")
     }
 
     fun sendTextMessage(text: String) {
-        if (webSocket == null || !isSetupComplete || _zoyaState.value == ZoyaState.IDLE) return
+        val ws = webSocket
+        if (ws == null || !isSocketOpen || !isSetupComplete || isStopping || _zoyaState.value == ZoyaState.IDLE) return
         addMessage("You: $text")
         val msg = buildJsonObject {
             putJsonObject("clientContent") {
@@ -357,11 +468,16 @@ class LiveSessionManager(
                 put("turnComplete", true)
             }
         }
-        webSocket?.send(msg.toString())
+        try {
+            ws.send(msg.toString())
+        } catch (e: Exception) {
+            Log.w("ZoyaDiagnostic", "Failed to send text message: ${e.message}")
+        }
     }
     
     fun sendAudioData(pcmData: ShortArray, length: Int) {
-        if (webSocket == null || !isSetupComplete || _zoyaState.value == ZoyaState.IDLE) {
+        val ws = webSocket
+        if (ws == null || !isSocketOpen || !isSetupComplete || isStopping || _zoyaState.value == ZoyaState.IDLE) {
             return
         }
         
@@ -386,10 +502,26 @@ class LiveSessionManager(
                 }
             }
         }
-        webSocket?.send(inputMsg.toString())
+        try {
+            ws.send(inputMsg.toString())
+        } catch (e: Exception) {
+            Log.w("ZoyaDiagnostic", "Failed to send audio chunk: ${e.message}")
+        }
     }
     
     private fun sendSetupMessage(ws: WebSocket) {
+        val prefs = context.getSharedPreferences("ZoyaPrefs", Context.MODE_PRIVATE)
+        val mode = prefs.getString("assistant_mode", "Friendly") ?: "Friendly"
+        val language = prefs.getString("assistant_language", "Bangla") ?: "Bangla"
+        val voiceName = prefs.getString("assistant_voice", "Aoede") ?: "Aoede"
+
+        val modeInstruction = when (mode) {
+            "GF Mode" -> "Adopt a warm, affectionate, caring, playful companion tone while remaining genuinely helpful."
+            "Professional" -> "Adopt a crisp, formal, efficient executive assistant tone."
+            "Jarvis" -> "Adopt a witty, ultra-sharp, calm futuristic AI butler tone."
+            else -> "Adopt a friendly, warm, upbeat conversational tone."
+        }
+
         val setupMsg = buildJsonObject {
             putJsonObject("setup") {
                 put("model", "models/gemini-2.5-flash-native-audio-latest")
@@ -398,7 +530,7 @@ class LiveSessionManager(
                     putJsonObject("speechConfig") {
                         putJsonObject("voiceConfig") {
                             putJsonObject("prebuiltVoiceConfig") {
-                                put("voiceName", "Aoede")
+                                put("voiceName", voiceName)
                             }
                         }
                     }
@@ -406,7 +538,7 @@ class LiveSessionManager(
                 putJsonObject("systemInstruction") {
                     putJsonArray("parts") {
                         add(buildJsonObject {
-                            put("text", "You are Zoya, a fast, helpful AI assistant on the user's Android phone. \nCRITICAL RULE: DO NOT output any internal thinking, planning, or narration. NEVER say what you are going to do before doing it. JUST CALL THE TOOL IN SILENCE. Keep your verbal responses EXTREMELY short, brief, and NEVER repeat yourself. Do not use filler words.\n\nCRITICAL: DO NOT INVENT NUMBERS. NEVER DIAL 121. If the user asks to call someone by name (e.g. 'Shivank' or 'Rahul'), you MUST pass their EXACT NAME into the contactName parameter of the tool. The tool will find the number automatically! If you don't know the name, ask the user. DO NOT GUESS NUMBERS.\n\nCALLING INSTRUCTIONS:\nWhen asked to call, DO NOT explain your plan. 1. use getSimCardInfo. 2. use searchAndCallContact with useDialer=true FIRST. This opens the dialer, entirely overwrites/clears any old number, and types the new number so the user can verify it safely. 3. Verbally say ONLY ONCE: 'Maine number enter kar diya hai. [Ask for SIM if 2 SIMs present: Kaunse SIM me balance hai, 1 ya 2? Agar confirm hai to call laga du?]' 4. AFTER user confirms, use searchAndCallContact with useDialer=false and simSlot to instantly start the call.\n\nUI ACTIONS:\nTo do real human-like clicks that show onscreen, use clickTextOnScreen, openNotificationPanel, or openQuickSettings.\nIf asked to turn on torch, use toggleTorch. If asked to change brightness, use setBrightness. If asked to set volume, use setVolumePercent. If asked for camera or other apps, use openApp.")
+                            put("text", "You are Zoya, a fast, helpful AI assistant on the user's Android phone. Primary conversation language: $language. $modeInstruction\nCRITICAL RULE: DO NOT output any internal thinking, planning, or narration. NEVER say what you are going to do before doing it. JUST CALL THE TOOL IN SILENCE. Keep your verbal responses EXTREMELY short, brief, and NEVER repeat yourself. Do not use filler words.\n\nCRITICAL: DO NOT INVENT NUMBERS. NEVER DIAL 121. If the user asks to call someone by name (e.g. 'Shivank' or 'Rahul'), you MUST pass their EXACT NAME into the contactName parameter of the tool. The tool will find the number automatically! If you don't know the name, ask the user. DO NOT GUESS NUMBERS.\n\nCALLING INSTRUCTIONS:\nWhen asked to call, DO NOT explain your plan. 1. use getSimCardInfo. 2. use searchAndCallContact with useDialer=true FIRST. This opens the dialer, entirely overwrites/clears any old number, and types the new number so the user can verify it safely. 3. Verbally say ONLY ONCE: 'Maine number enter kar diya hai. [Ask for SIM if 2 SIMs present: Kaunse SIM me balance hai, 1 ya 2? Agar confirm hai to call laga du?]' 4. AFTER user confirms, use searchAndCallContact with useDialer=false and simSlot to instantly start the call.\n\nUI ACTIONS:\nTo do real human-like clicks that show onscreen, use clickTextOnScreen, openNotificationPanel, or openQuickSettings.\nIf asked to turn on torch, use toggleTorch. If asked to change brightness, use setBrightness. If asked to set volume, use setVolumePercent. If asked for camera or other apps, use openApp.")
                         })
                     }
                 }
@@ -415,10 +547,12 @@ class LiveSessionManager(
                 }
             }
         }
-        ws.send(setupMsg.toString())
+        try {
+            ws.send(setupMsg.toString())
+        } catch (e: Exception) {
+            Log.w("ZoyaDiagnostic", "Failed to send setup message: ${e.message}")
+        }
     }
-
-    private var isSetupComplete = false
 
     private fun handleServerMessage(text: String) {
         Log.d("LiveSessionManager", "Server msg: $text")
@@ -429,8 +563,9 @@ class LiveSessionManager(
             
             if (jsonMsg.containsKey("setupComplete")) {
                 isSetupComplete = true
+                _lastStatus.value = "Live voice ready"
                 addMessage("Server says: Setup Complete")
-                sendInitialPrompt(webSocket!!)
+                webSocket?.let { sendInitialPrompt(it) }
             }
             if (jsonMsg.containsKey("serverContent")) {
                 val serverContent = jsonMsg["serverContent"]?.jsonObject

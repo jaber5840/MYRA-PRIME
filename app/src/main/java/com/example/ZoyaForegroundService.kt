@@ -56,8 +56,27 @@ class ZoyaForegroundService : Service() {
             private set
         var onStateChange: ((ZoyaState) -> Unit)? = null
 
+        private val _stateFlow = kotlinx.coroutines.flow.MutableStateFlow(ZoyaState.IDLE)
+        val stateFlow: kotlinx.coroutines.flow.StateFlow<ZoyaState> = _stateFlow.asStateFlow()
+
         private val _messages = kotlinx.coroutines.flow.MutableStateFlow<List<String>>(emptyList())
         val messages: kotlinx.coroutines.flow.StateFlow<List<String>> = _messages.asStateFlow()
+
+        private val _lastStatus = kotlinx.coroutines.flow.MutableStateFlow("")
+        val lastStatus: kotlinx.coroutines.flow.StateFlow<String> = _lastStatus.asStateFlow()
+
+        private val _audioLevel = kotlinx.coroutines.flow.MutableStateFlow(0f)
+        val audioLevel: kotlinx.coroutines.flow.StateFlow<Float> = _audioLevel.asStateFlow()
+
+        private val _isVoiceEnabled = kotlinx.coroutines.flow.MutableStateFlow(true)
+        val isVoiceEnabled: kotlinx.coroutines.flow.StateFlow<Boolean> = _isVoiceEnabled.asStateFlow()
+
+        fun setVoiceEnabled(enabled: Boolean) {
+            _isVoiceEnabled.value = enabled
+            if (!enabled) {
+                activeService?.clearAudioOutput()
+            }
+        }
 
         // Provide a way to send message from UI to active service if it exists
         var activeService: ZoyaForegroundService? = null
@@ -102,12 +121,18 @@ class ZoyaForegroundService : Service() {
             scope.launch {
                 liveSessionManager.zoyaState.collect { state ->
                     currentState = state
+                    _stateFlow.value = state
                     onStateChange?.invoke(state)
                 }
             }
             scope.launch {
                 liveSessionManager.messages.collect { msgList ->
                     _messages.value = msgList
+                }
+            }
+            scope.launch {
+                liveSessionManager.lastStatus.collect { status ->
+                    _lastStatus.value = status
                 }
             }
 
@@ -172,10 +197,34 @@ class ZoyaForegroundService : Service() {
     }
 
     private fun playAudio(data: ByteArray) {
+        if (!_isVoiceEnabled.value) return
         try {
             audioOutputQueue.offer(data)
+            if (data.size >= 2) {
+                var sum = 0L
+                val samples = minOf(data.size / 2, 400)
+                for (i in 0 until samples) {
+                    val sample = (data[i * 2].toInt() and 0xFF) or (data[i * 2 + 1].toInt() shl 8)
+                    sum += abs(sample.toShort().toLong())
+                }
+                val normalized = ((sum.toFloat() / samples) / 6000f).coerceIn(0f, 1f)
+                _audioLevel.value = maxOf(_audioLevel.value * 0.6f, normalized)
+            }
         } catch (e: Exception) {
             Log.e("ZoyaDiagnostic", "Error queueing audio", e)
+        }
+    }
+
+    fun clearAudioOutput() {
+        try {
+            audioOutputQueue.clear()
+            if (audioTrack?.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                audioTrack?.pause()
+                audioTrack?.flush()
+                audioTrack?.play()
+            }
+        } catch (e: Exception) {
+            Log.e("ZoyaDiagnostic", "Error clearing audio output", e)
         }
     }
 
@@ -254,28 +303,23 @@ class ZoyaForegroundService : Service() {
 
     private fun processAudio(buffer: ShortArray, length: Int) {
         val state = liveSessionManager.zoyaState.value
-        
+
+        var sum = 0L
+        for (i in 0 until length) {
+            sum += abs(buffer[i].toLong())
+        }
+        val avg = if (length > 0) sum.toFloat() / length else 0f
+        val micNormalized = (avg / 3500f).coerceIn(0f, 1f)
+        if (state == ZoyaState.LISTENING) {
+            _audioLevel.value = (_audioLevel.value * 0.5f + micNormalized * 0.5f).coerceIn(0f, 1f)
+        } else if (state != ZoyaState.SPEAKING) {
+            _audioLevel.value = (_audioLevel.value * 0.7f).coerceIn(0f, 1f)
+        }
+
         if (state != ZoyaState.IDLE) {
-            // Send data to Gemini Live if session is active 
+            // Send data to Gemini Live if session is active
             // (Even when speaking, to capture interruptions)
             liveSessionManager.sendAudioData(buffer, length)
-
-            if (state == ZoyaState.SPEAKING) {
-                // Determine if user is speaking to interrupt
-                var sum = 0L
-                for (i in 0 until length) {
-                    sum += abs(buffer[i].toLong())
-                }
-                val avg = if (length > 0) sum / length else 0
-                // We let Gemini Live API handle interruptions natively by sending audio.
-            }
-        } else {
-            // Reconnect if it disconnected unexpectedly
-            val now = System.currentTimeMillis()
-            if (now - lastFlushTime > 3000) {
-                lastFlushTime = now
-                liveSessionManager.startSession()
-            }
         }
     }
 
@@ -305,6 +349,8 @@ class ZoyaForegroundService : Service() {
         isRecording = false
         isAudioPlaybackActive = false
         currentState = ZoyaState.IDLE
+        _stateFlow.value = ZoyaState.IDLE
+        _audioLevel.value = 0f
         onStateChange?.invoke(currentState)
         audioOutputQueue.clear()
         try { audioRecord?.stop() } catch (e: Exception) {}
