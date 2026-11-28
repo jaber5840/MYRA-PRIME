@@ -408,7 +408,7 @@ class LiveSessionManager(
                         put("role", "user")
                         putJsonArray("parts") {
                             add(buildJsonObject {
-                                put("text", "Say a 2-word ready greeting in $language.")
+                                put("text", "Say a 1-2 word greeting like 'Hi!' in $language.")
                             })
                         }
                     })
@@ -549,8 +549,8 @@ class LiveSessionManager(
                         put("disabled", false)
                         put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
                         put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
-                        put("prefixPaddingMs", 100)
-                        put("silenceDurationMs", 250)
+                        put("prefixPaddingMs", 60)
+                        put("silenceDurationMs", 150)
                     }
                 }
                 putJsonObject("systemInstruction") {

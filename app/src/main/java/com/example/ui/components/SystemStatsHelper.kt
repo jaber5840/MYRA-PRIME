@@ -18,6 +18,12 @@ data class SystemSnapshot(
     val timeText: String
 )
 
+data class VoiceOption(
+    val styleLabel: String,
+    val voiceName: String,
+    val description: String
+)
+
 data class AssistantConfig(
     val mode: String,
     val language: String,
@@ -32,7 +38,28 @@ object AssistantPrefs {
 
     val availableModes = listOf("Friendly", "GF Mode", "Professional", "Jarvis")
     val availableLanguages = listOf("Bangla", "English", "Hindi")
-    val availableVoices = listOf("Aoede", "Puck", "Charon", "Kore", "Fenrir")
+
+    val voiceCatalog = listOf(
+        VoiceOption("Halki-phulki", "Aoede", "Breezy & natural"),
+        VoiceOption("Damdaar", "Kore", "Firm & expressive"),
+        VoiceOption("Jawaan", "Leda", "Youthful & cute"),
+        VoiceOption("Chamakdaar", "Zephyr", "Bright & cheerful"),
+        VoiceOption("Josheeli", "Laomedeia", "Upbeat & lively"),
+        VoiceOption("Mulaayam", "Despina", "Soft & gentle"),
+        VoiceOption("Saaf", "Erinome", "Clear & articulate"),
+        VoiceOption("Befikar", "Callirrhoe", "Easy-going & warm"),
+        VoiceOption("Chamakdaar", "Autonoe", "Bright & sweet"),
+        VoiceOption("Mature", "Gacrux", "Calm & mature"),
+        VoiceOption("Playful", "Puck", "Playful & crisp"),
+        VoiceOption("Deep", "Charon", "Deep & steady"),
+        VoiceOption("Bold", "Fenrir", "Bold & energetic")
+    )
+
+    val availableVoices = voiceCatalog.map { it.voiceName }
+
+    fun styleForVoice(voiceName: String): String {
+        return voiceCatalog.firstOrNull { it.voiceName == voiceName }?.styleLabel ?: voiceName
+    }
 
     fun loadConfig(context: Context): AssistantConfig {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)

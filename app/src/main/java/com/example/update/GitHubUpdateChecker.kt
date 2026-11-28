@@ -87,22 +87,22 @@ object GitHubUpdateChecker {
             client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
                     val errorMsg = when (response.code) {
-                        404 -> "No published release found for $normalized."
-                        403 -> "GitHub API rate limit reached. Try again later."
-                        else -> "GitHub check failed (HTTP ${response.code})."
+                        404 -> "No published update found yet."
+                        403 -> "Update server busy. Please try again shortly."
+                        else -> "Update check failed (HTTP ${response.code})."
                     }
                     return@withContext UpdateCheckState.Error(errorMsg)
                 }
 
                 val bodyStr = response.body?.string().orEmpty()
                 if (bodyStr.isBlank()) {
-                    return@withContext UpdateCheckState.Error("Empty response from GitHub.")
+                    return@withContext UpdateCheckState.Error("Empty response from update server.")
                 }
 
                 val obj = json.parseToJsonElement(bodyStr).jsonObject
                 val tagName = obj["tag_name"]?.jsonPrimitive?.content.orEmpty()
                 if (tagName.isBlank()) {
-                    return@withContext UpdateCheckState.Error("Release tag missing in GitHub response.")
+                    return@withContext UpdateCheckState.Error("Update version info missing.")
                 }
 
                 val title = obj["name"]?.jsonPrimitive?.content?.ifBlank { tagName } ?: tagName
@@ -135,7 +135,7 @@ object GitHubUpdateChecker {
                 }
             }
         } catch (e: Exception) {
-            UpdateCheckState.Error(e.localizedMessage ?: "Failed to connect to GitHub.")
+            UpdateCheckState.Error("Unable to reach update server. Check your connection.")
         }
     }
 

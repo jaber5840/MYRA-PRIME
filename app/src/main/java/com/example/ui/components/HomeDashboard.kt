@@ -27,6 +27,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.AutoAwesome
@@ -116,6 +117,7 @@ fun HomeDashboard(
     onOpenChat: () -> Unit,
     onOpenControls: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenVoiceEngine: () -> Unit,
     onOpenApiKeyDialog: () -> Unit,
     onUpdateAssistantConfig: (AssistantConfig) -> Unit,
     modifier: Modifier = Modifier
@@ -524,10 +526,11 @@ fun HomeDashboard(
                         )
                         Spacer(modifier = Modifier.weight(1f))
                         Text(
-                            text = assistantConfig.voice,
+                            text = "${AssistantPrefs.styleForVoice(assistantConfig.voice)} (${assistantConfig.voice})",
                             color = TextMuted,
                             fontSize = 11.sp,
-                            maxLines = 1
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
@@ -632,6 +635,10 @@ fun HomeDashboard(
         ModeConfigDialog(
             currentConfig = assistantConfig,
             onDismiss = { showModeDialog = false },
+            onOpenVoiceEngine = {
+                showModeDialog = false
+                onOpenVoiceEngine()
+            },
             onSave = { newConfig ->
                 onUpdateAssistantConfig(newConfig)
                 showModeDialog = false
@@ -798,11 +805,11 @@ private fun GlassStatCard(
 fun ModeConfigDialog(
     currentConfig: AssistantConfig,
     onDismiss: () -> Unit,
+    onOpenVoiceEngine: () -> Unit,
     onSave: (AssistantConfig) -> Unit
 ) {
     var mode by remember { mutableStateOf(currentConfig.mode) }
     var language by remember { mutableStateOf(currentConfig.language) }
-    var voice by remember { mutableStateOf(currentConfig.voice) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -829,21 +836,47 @@ fun ModeConfigDialog(
                     }
                 }
 
-                Text("Voice", color = TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                    AssistantPrefs.availableVoices.take(3).forEach { item ->
-                        ModeChoiceChip(item, voice == item, { voice = item }, Modifier.weight(1f))
-                    }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                    AssistantPrefs.availableVoices.drop(3).forEach { item ->
-                        ModeChoiceChip(item, voice == item, { voice = item }, Modifier.weight(1f))
+                Text("Voice Engine", color = TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Surface(
+                    onClick = onOpenVoiceEngine,
+                    shape = RoundedCornerShape(14.dp),
+                    color = ObsidianBg,
+                    border = BorderStroke(1.dp, NeonBlue.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("dialog_open_voice_engine_button")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = AssistantPrefs.styleForVoice(currentConfig.voice),
+                                color = TextPrimary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "${currentConfig.voice} • All voices & preview",
+                                color = NeonBlueBright,
+                                fontSize = 11.sp
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = "Open voice engine",
+                            tint = NeonBlueBright
+                        )
                     }
                 }
             }
         },
         confirmButton = {
-            TextButton(onClick = { onSave(AssistantConfig(mode, language, voice)) }) {
+            TextButton(onClick = { onSave(AssistantConfig(mode, language, currentConfig.voice)) }) {
                 Text("Apply", color = NeonBlueBright)
             }
         },

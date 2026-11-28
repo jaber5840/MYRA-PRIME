@@ -74,6 +74,7 @@ import com.example.ui.components.HomeDashboard
 import com.example.ui.screens.ChatScreen
 import com.example.ui.screens.ControlsScreen
 import com.example.ui.screens.SettingsScreen
+import com.example.ui.screens.VoiceEngineScreen
 import com.example.ui.theme.DeepNavySurface
 import com.example.ui.theme.GlassBorder
 import com.example.ui.theme.GlassCardBg
@@ -90,7 +91,8 @@ enum class ZoyaTab {
     HOME,
     CONTROLS,
     SETTINGS,
-    CHAT
+    CHAT,
+    VOICE_ENGINE
 }
 
 @Composable
@@ -99,6 +101,7 @@ fun ZoyaScreen() {
     val prefs = remember { context.getSharedPreferences("ZoyaPrefs", Context.MODE_PRIVATE) }
 
     var currentTab by remember { mutableStateOf(ZoyaTab.HOME) }
+    var previousTabBeforeVoiceEngine by remember { mutableStateOf(ZoyaTab.SETTINGS) }
     var apiKey by remember { mutableStateOf(LiveSessionManager.resolveApiKey(context)) }
     var showApiKeyDialog by remember { mutableStateOf(false) }
     var serviceStarted by remember { mutableStateOf(ZoyaForegroundService.activeService != null) }
@@ -203,7 +206,13 @@ fun ZoyaScreen() {
     }
 
     if (currentTab != ZoyaTab.HOME) {
-        BackHandler { currentTab = ZoyaTab.HOME }
+        BackHandler {
+            currentTab = if (currentTab == ZoyaTab.VOICE_ENGINE) {
+                previousTabBeforeVoiceEngine
+            } else {
+                ZoyaTab.HOME
+            }
+        }
     }
 
     Box(
@@ -238,13 +247,21 @@ fun ZoyaScreen() {
                         onOpenChat = { currentTab = ZoyaTab.CHAT },
                         onOpenControls = { currentTab = ZoyaTab.CONTROLS },
                         onOpenSettings = { currentTab = ZoyaTab.SETTINGS },
+                        onOpenVoiceEngine = {
+                            previousTabBeforeVoiceEngine = ZoyaTab.HOME
+                            currentTab = ZoyaTab.VOICE_ENGINE
+                        },
                         onOpenApiKeyDialog = { showApiKeyDialog = true },
                         onUpdateAssistantConfig = { newConfig ->
+                            val voiceChanged = newConfig.voice != assistantConfig.voice
                             assistantConfig = newConfig
                             AssistantPrefs.saveConfig(context, newConfig.mode, newConfig.language, newConfig.voice)
+                            if (voiceChanged && ZoyaForegroundService.activeService != null && zoyaState != ZoyaState.IDLE) {
+                                ZoyaForegroundService.activeService?.restartWithNewVoice()
+                            }
                             Toast.makeText(
                                 context,
-                                "Saved ${newConfig.mode} (${newConfig.language}, ${newConfig.voice})",
+                                "Saved ${newConfig.mode} (${newConfig.language}, ${AssistantPrefs.styleForVoice(newConfig.voice)})",
                                 Toast.LENGTH_SHORT
                             ).show()
                         }
@@ -256,9 +273,17 @@ fun ZoyaScreen() {
                         hasApiKey = apiKey.isNotEmpty(),
                         assistantConfig = assistantConfig,
                         onOpenApiKeyDialog = { showApiKeyDialog = true },
+                        onOpenVoiceEngine = {
+                            previousTabBeforeVoiceEngine = ZoyaTab.SETTINGS
+                            currentTab = ZoyaTab.VOICE_ENGINE
+                        },
                         onUpdateAssistantConfig = { newConfig ->
+                            val voiceChanged = newConfig.voice != assistantConfig.voice
                             assistantConfig = newConfig
                             AssistantPrefs.saveConfig(context, newConfig.mode, newConfig.language, newConfig.voice)
+                            if (voiceChanged && ZoyaForegroundService.activeService != null && zoyaState != ZoyaState.IDLE) {
+                                ZoyaForegroundService.activeService?.restartWithNewVoice()
+                            }
                         }
                     )
                 }
@@ -269,20 +294,43 @@ fun ZoyaScreen() {
                         onSendText = handleSendText
                     )
                 }
+                ZoyaTab.VOICE_ENGINE -> {
+                    VoiceEngineScreen(
+                        selectedVoice = assistantConfig.voice,
+                        language = assistantConfig.language,
+                        onSelectVoice = { option ->
+                            val updated = assistantConfig.copy(voice = option.voiceName)
+                            assistantConfig = updated
+                            AssistantPrefs.saveConfig(context, updated.mode, updated.language, updated.voice)
+                            Toast.makeText(
+                                context,
+                                "Voice set to ${option.styleLabel} (${option.voiceName})",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            if (ZoyaForegroundService.activeService != null && zoyaState != ZoyaState.IDLE) {
+                                ZoyaForegroundService.activeService?.restartWithNewVoice()
+                            }
+                        },
+                        onBack = { currentTab = previousTabBeforeVoiceEngine },
+                        onOpenNotifications = { currentTab = ZoyaTab.CHAT }
+                    )
+                }
             }
         }
 
-        // Floating Curved Bottom Dock + Central Glowing Mic Orb
-        FloatingBottomDock(
-            currentTab = currentTab,
-            isSessionActive = (serviceStarted || ZoyaForegroundService.activeService != null) && zoyaState != ZoyaState.IDLE,
-            onSelectTab = { currentTab = it },
-            onMicClick = launchOrToggleSession,
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
-                .padding(horizontal = 14.dp, vertical = 10.dp)
-        )
+        // Floating Curved Bottom Dock + Central Glowing Mic Orb (hidden on full-screen Voice Engine)
+        if (currentTab != ZoyaTab.VOICE_ENGINE) {
+            FloatingBottomDock(
+                currentTab = currentTab,
+                isSessionActive = (serviceStarted || ZoyaForegroundService.activeService != null) && zoyaState != ZoyaState.IDLE,
+                onSelectTab = { currentTab = it },
+                onMicClick = launchOrToggleSession,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(horizontal = 14.dp, vertical = 10.dp)
+            )
+        }
     }
 
     if (showApiKeyDialog) {

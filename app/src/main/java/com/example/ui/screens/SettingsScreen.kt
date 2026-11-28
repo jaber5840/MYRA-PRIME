@@ -1,9 +1,7 @@
 package com.example.ui.screens
 
 import android.Manifest
-import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -15,30 +13,25 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Key
-import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Security
-import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -62,10 +55,10 @@ import androidx.core.content.ContextCompat
 import com.example.BuildConfig
 import com.example.ui.components.AssistantConfig
 import com.example.ui.components.AssistantPrefs
+import com.example.ui.components.UpdateSystemCard
 import com.example.ui.theme.GlassBorder
 import com.example.ui.theme.GlassCardBg
 import com.example.ui.theme.GlassCardElevated
-import com.example.ui.theme.NeonAmber
 import com.example.ui.theme.NeonBlue
 import com.example.ui.theme.NeonBlueBright
 import com.example.ui.theme.NeonCrimson
@@ -83,6 +76,7 @@ fun SettingsScreen(
     hasApiKey: Boolean,
     assistantConfig: AssistantConfig,
     onOpenApiKeyDialog: () -> Unit,
+    onOpenVoiceEngine: () -> Unit,
     onUpdateAssistantConfig: (AssistantConfig) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -257,25 +251,41 @@ fun SettingsScreen(
             }
 
             Spacer(modifier = Modifier.height(10.dp))
-            Text("Voice", color = TextSecondary, fontSize = 12.sp)
-            Spacer(modifier = Modifier.height(4.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                AssistantPrefs.availableVoices.take(3).forEach { voice ->
-                    SettingChip(
-                        label = voice,
-                        selected = assistantConfig.voice == voice,
-                        onClick = { onUpdateAssistantConfig(assistantConfig.copy(voice = voice)) },
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                AssistantPrefs.availableVoices.drop(3).forEach { voice ->
-                    SettingChip(
-                        label = voice,
-                        selected = assistantConfig.voice == voice,
-                        onClick = { onUpdateAssistantConfig(assistantConfig.copy(voice = voice)) },
-                        modifier = Modifier.weight(1f)
+            Text("Voice Engine", color = TextSecondary, fontSize = 12.sp)
+            Spacer(modifier = Modifier.height(6.dp))
+            Surface(
+                onClick = onOpenVoiceEngine,
+                shape = RoundedCornerShape(14.dp),
+                color = ObsidianBg,
+                border = BorderStroke(1.dp, NeonBlue.copy(alpha = 0.45f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("open_voice_engine_button")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = AssistantPrefs.styleForVoice(assistantConfig.voice),
+                            color = TextPrimary,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "${assistantConfig.voice} • Tap to choose & preview",
+                            color = NeonBlueBright,
+                            fontSize = 12.sp
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = "Open voice engine",
+                        tint = NeonBlueBright
                     )
                 }
             }
@@ -322,208 +332,14 @@ fun SettingsScreen(
             PermissionRow("Phone (Direct Dial)", phoneGranted)
         }
 
-        // App Updates (GitHub Releases) Card
-        SettingsGlassCard {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.SystemUpdate,
-                        contentDescription = null,
-                        tint = NeonBlueBright
-                    )
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Column {
-                        Text("App Updates", color = TextPrimary, fontWeight = FontWeight.Medium)
-                        Text(
-                            text = "Current v${BuildConfig.VERSION_NAME}" +
-                                if (savedRepo.isNotEmpty()) " • $savedRepo" else "",
-                            color = TextSecondary,
-                            fontSize = 12.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-                IconButton(
-                    onClick = { showRepoDialog = true },
-                    modifier = Modifier.testTag("edit_github_repo_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Edit,
-                        contentDescription = "Configure GitHub repository",
-                        tint = TextSecondary,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-            }
+        // Stylish System Update Card (GitHub repo name kept hidden)
+        UpdateSystemCard(
+            updateState = updateState,
+            onCheckUpdates = { triggerUpdateCheck(savedRepo) },
+            onSecretRepoConfig = { showRepoDialog = true }
+        )
 
-            Spacer(modifier = Modifier.height(10.dp))
-
-            when (val state = updateState) {
-                UpdateCheckState.NoRepoConfigured -> {
-                    Text(
-                        text = "Set your GitHub repository (owner/repo) to automatically detect new releases.",
-                        color = TextMuted,
-                        fontSize = 12.sp
-                    )
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Button(
-                        onClick = { showRepoDialog = true },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = GlassCardElevated,
-                            contentColor = NeonBlueBright
-                        ),
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.testTag("configure_update_repo_button")
-                    ) {
-                        Text("Link GitHub Repo", fontSize = 12.sp)
-                    }
-                }
-
-                UpdateCheckState.Idle -> {
-                    Button(
-                        onClick = { triggerUpdateCheck(savedRepo) },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = GlassCardElevated,
-                            contentColor = NeonBlueBright
-                        ),
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.testTag("check_update_button")
-                    ) {
-                        Text("Check for Updates", fontSize = 12.sp)
-                    }
-                }
-
-                UpdateCheckState.Checking -> {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(18.dp),
-                            strokeWidth = 2.dp,
-                            color = NeonBlueBright
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Text("Checking GitHub releases...", color = TextSecondary, fontSize = 13.sp)
-                    }
-                }
-
-                is UpdateCheckState.UpToDate -> {
-                    Text(
-                        text = "You're up to date (${state.latestTag})",
-                        color = NeonEmerald,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Button(
-                            onClick = { triggerUpdateCheck(savedRepo) },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = GlassCardElevated,
-                                contentColor = NeonBlueBright
-                            ),
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier.testTag("check_update_button")
-                        ) {
-                            Text("Check Again", fontSize = 12.sp)
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(state.htmlUrl))
-                                context.startActivity(intent)
-                            },
-                            border = BorderStroke(1.dp, GlassBorder),
-                            shape = RoundedCornerShape(14.dp)
-                        ) {
-                            Text("View Release", color = TextSecondary, fontSize = 12.sp)
-                        }
-                    }
-                }
-
-                is UpdateCheckState.UpdateAvailable -> {
-                    Text(
-                        text = "New Release Available: ${state.release.tagName}",
-                        color = NeonAmber,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    if (state.release.releaseNotes.isNotBlank()) {
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = state.release.releaseNotes,
-                            color = TextSecondary,
-                            fontSize = 12.sp,
-                            maxLines = 4,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Button(
-                            onClick = {
-                                val targetUrl = state.release.apkDownloadUrl ?: state.release.htmlUrl
-                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl))
-                                context.startActivity(intent)
-                            },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = NeonBlue,
-                                contentColor = ObsidianBg
-                            ),
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier.testTag("download_update_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.OpenInNew,
-                                contentDescription = null,
-                                modifier = Modifier.size(15.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                if (state.release.apkDownloadUrl != null) "Download APK" else "Open Release",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
-                        OutlinedButton(
-                            onClick = { triggerUpdateCheck(savedRepo) },
-                            border = BorderStroke(1.dp, GlassBorder),
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier.testTag("check_update_button")
-                        ) {
-                            Text("Refresh", color = TextSecondary, fontSize = 12.sp)
-                        }
-                    }
-                }
-
-                is UpdateCheckState.Error -> {
-                    Text(
-                        text = state.message,
-                        color = NeonCrimson,
-                        fontSize = 12.sp
-                    )
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Button(
-                        onClick = { triggerUpdateCheck(savedRepo) },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = GlassCardElevated,
-                            contentColor = NeonBlueBright
-                        ),
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.testTag("check_update_button")
-                    ) {
-                        Text("Retry", fontSize = 12.sp)
-                    }
-                }
-            }
-        }
-
-        Spacer(modifier = Modifier.height(104.dp))
+        Spacer(modifier = Modifier.navigationBarsPadding().height(104.dp))
     }
 
     if (showRepoDialog) {
@@ -531,18 +347,18 @@ fun SettingsScreen(
         AlertDialog(
             onDismissRequest = { showRepoDialog = false },
             containerColor = GlassCardBg,
-            title = { Text("GitHub Repository", color = TextPrimary) },
+            title = { Text("Update Source", color = TextPrimary) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "Enter your GitHub repository as owner/repo or paste the GitHub URL.",
+                        "Configure private release source (owner/repo).",
                         color = TextSecondary,
                         fontSize = 13.sp
                     )
                     OutlinedTextField(
                         value = repoInput,
                         onValueChange = { repoInput = it },
-                        placeholder = { Text("username/zoya-assistant") },
+                        placeholder = { Text("owner/repo") },
                         singleLine = true
                     )
                 }

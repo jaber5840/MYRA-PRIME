@@ -177,7 +177,7 @@ class ZoyaForegroundService : Service() {
     private fun initAudioTrack() {
         try {
             val minBuf = AudioTrack.getMinBufferSize(outputSampleRate, outChannelConfig, audioFormat)
-            val finalBuf = if (minBuf > 0) minBuf * 2 else 4096
+            val finalBuf = if (minBuf > 0) minBuf else 4096
 
             val builder = AudioTrack.Builder()
                 .setAudioAttributes(
@@ -322,8 +322,9 @@ class ZoyaForegroundService : Service() {
         }
     }
 
-    private var consecutiveLoudChunks = 0
-    private var lastFlushTime = 0L
+    private var silentChunkCount = 0
+    private var lastUiLevelTime = 0L
+    private val silenceBuffer = ShortArray(480)
 
     private fun processAudio(buffer: ShortArray, length: Int) {
         val state = liveSessionManager.zoyaState.value
@@ -334,16 +335,30 @@ class ZoyaForegroundService : Service() {
         }
         val avg = if (length > 0) sum.toFloat() / length else 0f
         val micNormalized = (avg / 3500f).coerceIn(0f, 1f)
-        if (state == ZoyaState.LISTENING) {
-            _audioLevel.value = (_audioLevel.value * 0.5f + micNormalized * 0.5f).coerceIn(0f, 1f)
-        } else if (state != ZoyaState.SPEAKING) {
-            _audioLevel.value = (_audioLevel.value * 0.7f).coerceIn(0f, 1f)
+
+        val now = System.currentTimeMillis()
+        if (now - lastUiLevelTime >= 50L) {
+            lastUiLevelTime = now
+            if (state == ZoyaState.LISTENING) {
+                _audioLevel.value = (_audioLevel.value * 0.45f + micNormalized * 0.55f).coerceIn(0f, 1f)
+            } else if (state != ZoyaState.SPEAKING) {
+                _audioLevel.value = (_audioLevel.value * 0.7f).coerceIn(0f, 1f)
+            }
         }
 
         if (state != ZoyaState.IDLE) {
-            // Send data to Gemini Live if session is active
-            // (Even when speaking, to capture interruptions)
-            liveSessionManager.sendAudioData(buffer, length)
+            // Zero out pure ambient background hiss after 120ms of quiet so Gemini's VAD detects end-of-speech immediately
+            if (avg >= 260f) {
+                silentChunkCount = 0
+                liveSessionManager.sendAudioData(buffer, length)
+            } else {
+                silentChunkCount++
+                if (silentChunkCount <= 4) {
+                    liveSessionManager.sendAudioData(buffer, length)
+                } else {
+                    liveSessionManager.sendAudioData(silenceBuffer, minOf(length, silenceBuffer.size))
+                }
+            }
         }
     }
 
@@ -365,6 +380,14 @@ class ZoyaForegroundService : Service() {
 
     fun reconnectSession() {
         liveSessionManager.startSession()
+    }
+
+    fun restartWithNewVoice() {
+        scope.launch {
+            liveSessionManager.stopSession()
+            delay(150)
+            liveSessionManager.startSession()
+        }
     }
 
     override fun onDestroy() {
